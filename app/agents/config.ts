@@ -1,7 +1,7 @@
 import { AgentType, AgentConfig } from "./types";
 
 export const agentConfigs: Record<AgentType, AgentConfig> = {
-  databaseSearch: {
+  gigsDatabaseSearch: {
     name: "Database Search Agent",
     description:
       "For extracting search parameters from user queries to look up data for gigs in Sydney, and returning the results",

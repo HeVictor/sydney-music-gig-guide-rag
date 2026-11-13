@@ -350,7 +350,7 @@ For venues, add any venue names mentioned into the output array — a query can 
   return formatGigsAsBulletList(gigs);
 };
 
-export const databaseSearchAgent = async (
+export const gigsDatabaseSearchAgent = async (
   agentRequest: AgentRequest,
 ): Promise<AgentResponse> => {
   const retrievedGigsContext = await databaseQueryAgent(agentRequest);
