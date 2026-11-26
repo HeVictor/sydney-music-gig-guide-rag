@@ -5,7 +5,10 @@ import { streamText } from "ai";
 import { openai } from "@ai-sdk/openai";
 import { openaiClient } from "../libs/openai";
 import { buildActNameSearchVariants } from "../libs/utils/actNameVariants";
-import { getSydneyDateContext } from "../libs/utils/sydneyDateContext";
+import {
+  getSydneyDateContext,
+  type SydneyDateContext,
+} from "../libs/utils/sydneyDateContext";
 import {
   findArtistsByNameVariants,
   getMusicReleasesBySuppliedWhereClause,
@@ -48,6 +51,33 @@ const SECONDARY_TYPES = [
 ] as const;
 type SecondaryType = (typeof SECONDARY_TYPES)[number];
 
+// MusicBrainz release statuses, as stored in music_release_statuses.status.
+// Status belongs to individual releases (editions), so a release group can
+// have several.
+const RELEASE_STATUSES = [
+  "Official",
+  "Promotion",
+  "Bootleg",
+  "Pseudo-Release",
+  "Withdrawn",
+  "Expunged",
+  "Cancelled",
+] as const;
+type ReleaseStatus = (typeof RELEASE_STATUSES)[number];
+
+// A release group is left out unless the user asks for it (or names a
+// specific title) when ALL of its releases have one of these statuses. A
+// group with at least one other kind of release is kept: an Official release
+// plus a Withdrawn reissue is still an official release. "Promotion" is
+// deliberately not listed.
+const DEFAULT_EXCLUDED_STATUSES: ReleaseStatus[] = [
+  "Withdrawn",
+  "Expunged",
+  "Cancelled",
+  "Bootleg",
+  "Pseudo-Release",
+];
+
 // Describes exactly what the LLM must output — no Dates, no .transform(), no
 // .default() acting as an effect (Zod v4's JSON Schema generation throws on
 // those). Dates are partial ISO strings because that's how MusicBrainz
@@ -82,6 +112,18 @@ const releaseSearchSchema = z.object({
     .describe(
       "True only if the user wants regular studio releases only, with no live albums, compilations, remixes, soundtracks or other special releases",
     ),
+  releaseStatuses: z
+    .array(z.enum(RELEASE_STATUSES))
+    .nullable()
+    .describe(
+      'Only include releases that have at least one edition with one of these statuses, e.g. ["Bootleg"] for bootlegs or ["Cancelled"] for cancelled releases. Null unless the user specifically asks for such releases',
+    ),
+  includeAllStatuses: z
+    .boolean()
+    .nullable()
+    .describe(
+      "True only if the user explicitly wants every kind of release, including bootlegs, pseudo-releases, withdrawn, expunged and cancelled ones",
+    ),
   releaseTitles: z
     .array(z.string())
     .nullable()
@@ -97,6 +139,12 @@ const releaseSearchSchema = z.object({
     .nullable()
     .describe(
       'Latest release date as a partial ISO date: "YYYY", "YYYY-MM" or "YYYY-MM-DD"',
+    ),
+  includeUpcomingReleases: z
+    .boolean()
+    .nullable()
+    .describe(
+      "True only if the user explicitly asks about releases that haven't come out yet (upcoming, announced or future releases)",
     ),
   sortOrder: z
     .enum(["newest_first", "oldest_first"])
@@ -125,13 +173,22 @@ type ReleaseSearchProps = {
   excludedSecondaryTypes: SecondaryType[] | null;
   /** Only releases with no secondary types at all (plain studio releases). */
   studioReleasesOnly: boolean;
+  /** Only releases with at least one edition having one of these statuses. */
+  releaseStatuses: ReleaseStatus[] | null;
+  /** True when the user explicitly wants every kind of release. */
+  includeAllStatuses: boolean;
   releaseTitles: string[] | null;
   /** Lower bound as given ("2004", "2004-03" or "2004-03-15"). Compared as a
    *  string against first_release_date, which works because a shorter
    *  partial date sorts before any longer date it prefixes. */
   releasedFrom: string | null;
   /** Upper bound expanded to the last day of the period ("2004" becomes
-   *  "2004-12-31") so year-only and month-only releases are still included. */
+   *  "2004-12-31") so year-only and month-only releases are still included.
+   *  Releases that haven't come out yet are excluded by default: the bound
+   *  is capped at today when the period includes today, and set to today
+   *  when no end was given — unless the user asked for upcoming releases,
+   *  named a future date or named a specific release title. null means no
+   *  upper bound. */
   releasedToInclusive: string | null;
   sortOrder: SortOrder;
   /** Whether the user actually expressed an ordering ("latest", "first",
@@ -167,21 +224,65 @@ function parseLowerBound(value: string | null): string | null {
   return parsePartialDate(value)?.text ?? null;
 }
 
-function parseUpperBound(value: string | null): string | null {
+/** Works out the upper bound for first_release_date.
+ *
+ *  Releases that haven't come out yet are excluded by default, so the bound
+ *  never extends past today unless the user opted in:
+ *   - They explicitly asked for upcoming releases, or named a specific
+ *     release title — the release they're after may not have come out yet
+ *     (allowUnreleased).
+ *   - They named a future date: a range starting in the future, an end
+ *     period that is wholly in the future ("2027"), or an exact future date.
+ *     They want that period, so it isn't second-guessed.
+ *
+ *  Otherwise:
+ *   - No end given: the bound is today.
+ *   - An end period that includes today ("2026" during 2026) is capped at
+ *     today instead of the end of the period.
+ *   - A past period is expanded to its last day ("2004" becomes
+ *     "2004-12-31") so year-only and month-only releases are still included.
+ *
+ *  Returns null for "no upper bound". `lowerBound` is the already-parsed
+ *  start of the range; partial dates compare correctly against a full date
+ *  as strings ("2027" > "2026-11-13", "2026" < "2026-11-13"). */
+function parseUpperBound(
+  value: string | null,
+  lowerBound: string | null,
+  todayIso: string,
+  allowUnreleased: boolean,
+): string | null {
   const parsed = parsePartialDate(value);
-  if (!parsed) return null;
 
+  if (!parsed) {
+    // No (usable) end bound given.
+    const startsInFuture = lowerBound !== null && lowerBound > todayIso;
+    return allowUnreleased || startsInFuture ? null : todayIso;
+  }
+
+  // An exact day is used as given.
   if (parsed.day !== null) return parsed.text;
 
+  let periodEnd: string;
+  let periodIncludesToday: boolean;
+
   if (parsed.month !== null) {
+    const monthText = String(parsed.month).padStart(2, "0");
     // Day 0 of the following month is the last day of this one.
     const lastDay = new Date(
       Date.UTC(parsed.year, parsed.month, 0),
     ).getUTCDate();
-    return `${parsed.yearText}-${String(parsed.month).padStart(2, "0")}-${String(lastDay).padStart(2, "0")}`;
+    periodEnd = `${parsed.yearText}-${monthText}-${String(lastDay).padStart(2, "0")}`;
+    periodIncludesToday = todayIso.startsWith(
+      `${parsed.yearText}-${monthText}`,
+    );
+  } else {
+    periodEnd = `${parsed.yearText}-12-31`;
+    periodIncludesToday = todayIso.startsWith(parsed.yearText);
   }
 
-  return `${parsed.yearText}-12-31`;
+  return periodIncludesToday && !allowUnreleased && periodEnd > todayIso
+    ? todayIso
+    : periodEnd;
 }
 
 function cleanStringList(values: string[] | null): string[] | null {
@@ -196,6 +297,7 @@ function cleanStringList(values: string[] | null): string[] | null {
 
 function normalizeReleaseSearchProps(
   raw: RawReleaseSearchProps,
+  todayIso: string,
 ): ReleaseSearchProps {
   const limit =
     raw.limit !== null && Number.isFinite(raw.limit) && raw.limit >= 1
@@ -203,6 +305,13 @@ function normalizeReleaseSearchProps(
       : null;
 
   const studioReleasesOnly = raw.studioReleasesOnly === true;
+  const releasedFrom = parseLowerBound(raw.releasedFrom);
+  const releaseTitles = cleanStringList(raw.releaseTitles);
+  // Releases that haven't come out yet are excluded by default, except when
+  // the user explicitly asked for upcoming releases or named a specific
+  // release title (the release they're asking about may not be out yet).
+  const allowUnreleased =
+    raw.includeUpcomingReleases === true || releaseTitles !== null;
 
   return {
     artists: cleanStringList(raw.artists),
@@ -223,15 +332,38 @@ function normalizeReleaseSearchProps(
         ? Array.from(new Set(raw.excludedSecondaryTypes))
         : null,
     studioReleasesOnly,
-    releaseTitles: cleanStringList(raw.releaseTitles),
-    releasedFrom: parseLowerBound(raw.releasedFrom),
-    releasedToInclusive: parseUpperBound(raw.releasedTo),
+    releaseStatuses:
+      raw.releaseStatuses && raw.releaseStatuses.length > 0
+        ? Array.from(new Set(raw.releaseStatuses))
+        : null,
+    includeAllStatuses: raw.includeAllStatuses === true,
+    releaseTitles,
+    releasedFrom,
+    releasedToInclusive: parseUpperBound(
+      raw.releasedTo,
+      releasedFrom,
+      todayIso,
+      allowUnreleased,
+    ),
     // A discography reads most naturally oldest to newest, so that's the
     // default when the user doesn't say otherwise.
     sortOrder: raw.sortOrder ?? "oldest_first",
     sortOrderSpecified: raw.sortOrder !== null,
     limit,
   };
+}
+
+/** Whether bootleg, pseudo-release, withdrawn, expunged and cancelled
+ *  releases should be left out of the results. That's the default, but not
+ *  when the user asked for specific statuses, asked for everything, or named
+ *  a specific release title — the release they're after could itself be one
+ *  of these. */
+function appliesDefaultStatusExclusion(props: ReleaseSearchProps): boolean {
+  return (
+    props.releaseStatuses === null &&
+    !props.includeAllStatuses &&
+    props.releaseTitles === null
+  );
 }
 
 function constructWhereClause(
@@ -251,28 +383,40 @@ function constructWhereClause(
   // Conditions on a release's secondary types. Each is its own AND entry
   // because they're all conditions on the same relation. With none of them
   // set, releases of every secondary type are included.
-  const secondaryTypeConditions: Prisma.MusicReleaseWhereInput[] = [];
+  const relationConditions: Prisma.MusicReleaseWhereInput[] = [];
 
   if (props.studioReleasesOnly) {
     // No secondary types at all. (Releases stored before secondary types
     // were tracked also have no rows, so they count as studio releases until
     // resolveActReleases.ts has backfilled them.)
-    secondaryTypeConditions.push({ secondaryTypes: { none: {} } });
+    relationConditions.push({ secondaryTypes: { none: {} } });
   }
   if (props.secondaryTypes) {
     // Only releases with at least one of the requested types (e.g. live albums).
-    secondaryTypeConditions.push({
+    relationConditions.push({
       secondaryTypes: { some: { type: { in: props.secondaryTypes } } },
     });
   }
   if (props.excludedSecondaryTypes) {
     // Nothing with any of the excluded types (e.g. "albums but not live ones").
-    secondaryTypeConditions.push({
+    relationConditions.push({
       secondaryTypes: { none: { type: { in: props.excludedSecondaryTypes } } },
     });
   }
-  if (secondaryTypeConditions.length > 0) {
-    whereClause.AND = secondaryTypeConditions;
+  if (props.releaseStatuses) {
+    // The user asked for specific kinds of release (e.g. bootlegs): groups
+    // with at least one edition having one of those statuses.
+    relationConditions.push({
+      statuses: { some: { status: { in: props.releaseStatuses } } },
+    });
+  } else if (appliesDefaultStatusExclusion(props)) {
+    // Only leave out groups whose editions ALL have an excluded status.
+    relationConditions.push({
+      statuses: { some: { status: { notIn: DEFAULT_EXCLUDED_STATUSES } } },
+    });
+  }
+  if (relationConditions.length > 0) {
+    whereClause.AND = relationConditions;
   }
 
   if (props.releaseTitles) {
@@ -296,7 +440,10 @@ function constructWhereClause(
   return whereClause;
 }
 
-function formatRelease(release: MusicReleaseWithArtist): string {
+function formatRelease(
+  release: MusicReleaseWithArtist,
+  todayIso: string,
+): string {
   const primaryType = release.primaryType ?? "Release";
   const secondaryTypes = release.secondaryTypes.map(
     (secondary) => secondary.type,
@@ -307,6 +454,15 @@ function formatRelease(release: MusicReleaseWithArtist): string {
       : primaryType;
   const date = release.firstReleaseDate ?? "date unknown";
 
+  // A date after today means the release hasn't come out yet. It's flagged in
+  // the data itself so the answer is worded correctly without relying on the
+  // model to compare dates. Partial dates compare as strings against a full
+  // date, so "2027" and "2026-12" are flagged; a year-only date in the
+  // current year can't be placed relative to today, so it isn't.
+  const isUpcoming =
+    release.firstReleaseDate !== null && release.firstReleaseDate > todayIso;
+  const dateText = isUpcoming ? `${date} (UPCOMING — not yet released)` : date;
+
   // Country and disambiguation tell apart different artists that share a name.
   const artist = release.artist;
   const artistDetail = [artist.country, artist.disambiguation]
@@ -316,14 +472,24 @@ function formatRelease(release: MusicReleaseWithArtist): string {
     ? `${artist.name} (${artistDetail})`
     : artist.name;
 
-  return `- **${release.title}** — ${type}, ${date} — ${artistText}`;
+  // Label releases that only exist in an unofficial or discontinued form.
+  // These only appear when explicitly asked for or named, since they're
+  // excluded by default.
+  const statuses = release.statuses.map((entry) => entry.status);
+  const onlyExcludedStatuses =
+    statuses.length > 0 &&
+    statuses.every((status) =>
+      (DEFAULT_EXCLUDED_STATUSES as string[]).includes(status),
+    );
+  const statusText = onlyExcludedStatuses ? ` [${statuses.join(", ")}]` : "";
+
+  return `- **${release.title}** — ${type}, ${dateText}${statusText} — ${artistText}`;
 }
 
 const releaseQueryAgent = async (
   agentRequest: AgentRequest,
+  today: SydneyDateContext,
 ): Promise<string> => {
-  const today = getSydneyDateContext();
-
   const prompt = `
 You specialise in extracting search parameters for looking up music releases (albums, EPs and singles) by artists from the user query according to the structured output.
 
@@ -339,6 +505,10 @@ For excludedSecondaryTypes, set it when the user wants certain kinds of release 
 
 For studioReleasesOnly, set it to true only when the user wants regular studio releases only, e.g. "studio albums only" or "just the original studio albums" — this leaves out live albums, compilations, remixes, soundtracks and other special releases. Otherwise set it to false.
 
+For releaseStatuses, only set it when the user specifically asks about a kind of release that is normally hidden: bootlegs (["Bootleg"]), pseudo-releases such as translated or transliterated editions (["Pseudo-Release"]), withdrawn releases (["Withdrawn"]), expunged releases (["Expunged"]) or cancelled releases (["Cancelled"]). Bootleg, pseudo-release, withdrawn, expunged and cancelled releases are left out of results by default, so leave releaseStatuses null for ordinary requests like "all albums by X".
+
+For includeAllStatuses, set it to true only if the user explicitly wants every kind of release, including bootlegs, pseudo-releases, withdrawn, expunged and cancelled ones, e.g. "everything, even bootlegs". Otherwise set it to false.
+
 For releaseTitles, only add titles the user explicitly names (e.g. a question about when a particular album came out).
 
 For releasedFrom and releasedTo, output partial ISO dates ("YYYY", "YYYY-MM" or "YYYY-MM-DD") using only as much precision as the user gave:
@@ -347,11 +517,16 @@ For releasedFrom and releasedTo, output partial ISO dates ("YYYY", "YYYY-MM" or 
 - "in the 90s" means releasedFrom "1990" and releasedTo "1999".
 Leave either null if the query doesn't specify it.
 
+By default only releases that have already come out are wanted, so releases dated after today (${today.dateIso}) are left out:
+- If the user's year or month includes today, such as "this year", "in ${today.dateIso.slice(0, 4)}" or "this month", set releasedTo to today's full date (${today.dateIso}) instead of the end of the period, and keep releasedFrom at the precision the user gave: "in ${today.dateIso.slice(0, 4)}" means releasedFrom "${today.dateIso.slice(0, 4)}" and releasedTo "${today.dateIso}".
+- If the user gives no end date, leave releasedTo null. The system automatically restricts results to releases that are already out. This includes "latest" and "most recent" requests.
+- A date the user names that is in the future (e.g. "in 2027", "from March next year") is wanted as given, so don't cap it at today.
+- If the user names a specific release title, the default doesn't apply, since the release they're asking about may not have come out yet: leave releasedTo null unless they gave an end date.
+- Only when the user explicitly asks about releases that haven't come out yet (upcoming, announced or future releases) set includeUpcomingReleases to true. If they ask only about upcoming releases (e.g. "what albums are coming out soon"), also set releasedFrom to today's date (${today.dateIso}). If they want upcoming releases together with existing ones (e.g. "everything including upcoming"), leave releasedFrom as otherwise determined. In all other cases set includeUpcomingReleases to false.
+
 For sortOrder: "latest", "newest" or "most recent" means "newest_first"; "first", "earliest" or "debut" means "oldest_first". Otherwise leave it null.
 
 For limit: "the latest single" means 1, "the last 3 albums" means 3. If the user asks for "all" releases or gives no number, leave it null.
-
-When the user asks for the "latest" or "most recent" release, set releasedTo to today's date (${today.dateIso}) so releases that haven't come out yet are excluded — unless they explicitly ask about upcoming releases.
   `;
 
   const completion = await openaiClient.chat.completions.parse({
@@ -374,7 +549,7 @@ When the user asks for the "latest" or "most recent" release, set releasedTo to 
     return `Could not parse user query to search props. Refusal message: ${completion.choices[0].message.refusal}`;
   }
 
-  const props = normalizeReleaseSearchProps(rawProps);
+  const props = normalizeReleaseSearchProps(rawProps, today.dateIso);
 
   // Resolve artist names to artists first, so a name with no match can be
   // reported as "artist not found" rather than as "no releases found" —
@@ -451,16 +626,24 @@ When the user asks for the "latest" or "most recent" release, set releasedTo to 
       `excluding ${props.excludedSecondaryTypes.join(", ")} releases`,
     );
   }
+  if (props.releaseStatuses) {
+    filterNotes.push(`only ${props.releaseStatuses.join(", ")} releases`);
+  }
   const header = `Matching releases (${[ordering, ...filterNotes].join("; ")}):`;
-  return [header, ...releases.map(formatRelease), ...notes].join("\n");
+  return [
+    header,
+    ...releases.map((release) => formatRelease(release, today.dateIso)),
+    ...notes,
+  ].join("\n");
 };
 
 export const musicReleasesDatabaseSearchAgent = async (
   agentRequest: AgentRequest,
 ): Promise<AgentResponse> => {
-  const retrievedReleasesContext = await releaseQueryAgent(agentRequest);
+  const today = getSydneyDateContext();
+  const retrievedReleasesContext = await releaseQueryAgent(agentRequest, today);
 
-  const systemPrompt = `You are a helpful assistant that answers questions about music releases (albums, EPs and singles) by artists, based on the provided context. The context can be any of the following:
+  const systemPrompt = `You are a helpful assistant that answers questions about music releases (albums, EPs and singles) by artists, based on the provided context. Today's date in Sydney, Australia is ${today.dateLong} (${today.dateIso}). The context can be any of the following:
   - A list of matching releases, ordered as stated at the top of the list, each with its type, release date and artist.
   - A message stating that the user query could not be parsed to search props.
   - A message stating that no artists matching the query could be found.
@@ -468,7 +651,7 @@ export const musicReleasesDatabaseSearchAgent = async (
   A list or message may end with notes about artists that could not be found.
 
   If the context states the user query could not be parsed, just respond that "An error has occurred and we cannot fetch any music releases for you at this time."
-  For all other contexts, answer using only the context. Never invent releases, dates or artists that are not in the context. If an artist or release could not be found, say so plainly — the data comes from MusicBrainz and may not cover every artist. A release date can be a year only when the exact date isn't known. Secondary types such as Live or Compilation are shown in brackets after the release type. Lists include every kind of release, live albums and compilations among them, unless the user asked for specific types, so point out a release's secondary type where it helps (for example when they asked for albums and a live album appears). The list header states any filters that were applied, such as studio releases only or certain types excluded. When several artists share a name they are told apart by the country in brackets; mention that if it matters for the answer.
+  For all other contexts, answer using only the context. Never invent releases, dates or artists that are not in the context. If an artist or release could not be found, say so plainly — the data comes from MusicBrainz and may not cover every artist. A release date can be a year only when the exact date isn't known. Releases marked UPCOMING — not yet released have a release date in the future: always make clear in your answer that such a release has not come out yet, using future-tense wording such as "is due out on" or "is scheduled for release on", and never say it "was released" or "came out". If the list mixes released and upcoming releases, keep them clearly distinct. Secondary types such as Live or Compilation are shown in brackets after the release type. Lists include every kind of release, live albums and compilations among them, unless the user asked for specific types, so point out a release's secondary type where it helps (for example when they asked for albums and a live album appears). The list header states any filters that were applied, such as studio releases only or certain types excluded. When several artists share a name they are told apart by the country in brackets; mention that if it matters for the answer. Bootleg, pseudo-release, withdrawn, expunged and cancelled releases are left out of lists by default, so one only appears if the user asked for it or named it. A status in square brackets after the date, such as [Bootleg] or [Cancelled], means the release is only known in that unofficial or discontinued form: say so when you mention it, and note that a [Cancelled] release was planned but never came out.
   `;
 
   return {
@@ -485,3 +668,5 @@ export const musicReleasesDatabaseSearchAgent = async (
     ],
   };
 };
+
+// todo: copy new file from claude
