@@ -2,11 +2,13 @@ import { gigsDatabaseSearchAgent } from "./gigsDatabaseSearchAgent";
 import { generalArtistInfoRagAgent } from "./generalArtistInfoRagAgent";
 import { AgentType, AgentRequest, AgentResponse } from "./types";
 import { unknownAgent } from "./unknownAgent";
+import { musicReleasesDatabaseSearchAgent } from "./musicReleasesDatabaseSearchAgent";
 
 type AgentExecutor = (request: AgentRequest) => Promise<AgentResponse>;
 
 export const agentRegistry: Record<AgentType, AgentExecutor> = {
   gigsDatabaseSearch: gigsDatabaseSearchAgent,
+  musicReleasesDatabaseSearch: musicReleasesDatabaseSearchAgent,
   generalArtistInfoRag: generalArtistInfoRagAgent,
   unknown: unknownAgent,
 };

@@ -158,8 +158,43 @@ model MusicRelease {
   firstReleaseDate String?  @map("first_release_date") @db.VarChar(10) // kept as text: MusicBrainz dates can be partial (YYYY, YYYY-MM, or YYYY-MM-DD)
   createdAt        DateTime @default(now()) @map("created_at")
 
-  artist MusicArtist @relation(fields: [artistId], references: [id], onDelete: Cascade)
+  artist         MusicArtist                 @relation(fields: [artistId], references: [id], onDelete: Cascade)
+  secondaryTypes MusicReleaseSecondaryType[]
+  statuses       MusicReleaseStatus[]
 
   @@index([artistId])
   @@map("music_releases")
+}
+
+/** MusicBrainz secondary types for a release-group, one row per type — a
+ *  release-group can have several (e.g. both "Live" and "Compilation"), and
+ *  a plain studio release has none. Values are MusicBrainz's own: e.g.
+ *  "Live", "Compilation", "Soundtrack", "Remix", "DJ-mix", "Demo". */
+model MusicReleaseSecondaryType {
+  releaseId String @map("release_id") @db.Char(36)
+  type      String @db.VarChar(50)
+
+  release MusicRelease @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+
+  @@id([releaseId, type])
+  @@index([type])
+  @@map("music_release_secondary_types")
+}
+
+/** MusicBrainz release statuses for a release-group, one row per distinct
+ *  status among its releases (editions). Status says how "official" a
+ *  release is — it belongs to releases, not release groups, so a group can
+ *  have several (e.g. an Official release plus a Withdrawn reissue).
+ *  Values: "Official", "Promotion", "Bootleg", "Pseudo-Release",
+ *  "Withdrawn", "Expunged", "Cancelled", or "Unspecified" for a release
+ *  with no status set. A group with no rows had no releases found. */
+model MusicReleaseStatus {
+  releaseId String @map("release_id") @db.Char(36)
+  status    String @db.VarChar(30)
+
+  release MusicRelease @relation(fields: [releaseId], references: [id], onDelete: Cascade)
+
+  @@id([releaseId, status])
+  @@index([status])
+  @@map("music_release_statuses")
 }

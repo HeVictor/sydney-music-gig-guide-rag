@@ -410,7 +410,7 @@ function constructWhereClause(
       statuses: { some: { status: { in: props.releaseStatuses } } },
     });
   } else if (appliesDefaultStatusExclusion(props)) {
-    // Only leave out groups whose editions ALL have an excluded status.
+    // Leave out groups whose editions ALL have an excluded status.
     relationConditions.push({
       statuses: { some: { status: { notIn: DEFAULT_EXCLUDED_STATUSES } } },
     });
@@ -443,6 +443,7 @@ function constructWhereClause(
 function formatRelease(
   release: MusicReleaseWithArtist,
   todayIso: string,
+  requestedStatuses: ReleaseStatus[] | null,
 ): string {
   const primaryType = release.primaryType ?? "Release";
   const secondaryTypes = release.secondaryTypes.map(
@@ -472,16 +473,36 @@ function formatRelease(
     ? `${artist.name} (${artistDetail})`
     : artist.name;
 
-  // Label releases that only exist in an unofficial or discontinued form.
-  // These only appear when explicitly asked for or named, since they're
-  // excluded by default.
+  // Status labels. Excluded statuses (bootleg, withdrawn, etc.) only appear
+  // in results when the user asked for them or named a release, and the
+  // label says which kind of release it is:
+  //  - Every edition has an excluded status: the release only exists in that
+  //    form, so label it with the statuses, e.g. "[Bootleg]".
+  //  - Some editions are official but the user asked for specific statuses:
+  //    label which requested ones it has, e.g. "[has Bootleg edition]", so an
+  //    official album with one bootleg edition isn't described as a bootleg.
+  //  - Otherwise no label: an ordinary release.
+  const excludedStatuses = DEFAULT_EXCLUDED_STATUSES as string[];
   const statuses = release.statuses.map((entry) => entry.status);
   const onlyExcludedStatuses =
     statuses.length > 0 &&
-    statuses.every((status) =>
-      (DEFAULT_EXCLUDED_STATUSES as string[]).includes(status),
+    statuses.every((status) => excludedStatuses.includes(status));
+
+  let statusText = "";
+  if (onlyExcludedStatuses) {
+    statusText = ` [${statuses.join(", ")}]`;
+  } else if (requestedStatuses) {
+    // Only unusual statuses are worth labelling; asking for "Official"
+    // shouldn't tag every result.
+    const matching = statuses.filter(
+      (status) =>
+        excludedStatuses.includes(status) &&
+        (requestedStatuses as string[]).includes(status),
     );
-  const statusText = onlyExcludedStatuses ? ` [${statuses.join(", ")}]` : "";
+    if (matching.length > 0) {
+      statusText = ` [has ${matching.join(" and ")} ${matching.length > 1 ? "editions" : "edition"}]`;
+    }
+  }
 
   return `- **${release.title}** — ${type}, ${dateText}${statusText} — ${artistText}`;
 }
@@ -627,12 +648,16 @@ For limit: "the latest single" means 1, "the last 3 albums" means 3. If the user
     );
   }
   if (props.releaseStatuses) {
-    filterNotes.push(`only ${props.releaseStatuses.join(", ")} releases`);
+    filterNotes.push(
+      `releases with at least one ${props.releaseStatuses.join(" or ")} edition`,
+    );
   }
   const header = `Matching releases (${[ordering, ...filterNotes].join("; ")}):`;
   return [
     header,
-    ...releases.map((release) => formatRelease(release, today.dateIso)),
+    ...releases.map((release) =>
+      formatRelease(release, today.dateIso, props.releaseStatuses),
+    ),
     ...notes,
   ].join("\n");
 };
@@ -651,7 +676,7 @@ export const musicReleasesDatabaseSearchAgent = async (
   A list or message may end with notes about artists that could not be found.
 
   If the context states the user query could not be parsed, just respond that "An error has occurred and we cannot fetch any music releases for you at this time."
-  For all other contexts, answer using only the context. Never invent releases, dates or artists that are not in the context. If an artist or release could not be found, say so plainly — the data comes from MusicBrainz and may not cover every artist. A release date can be a year only when the exact date isn't known. Releases marked UPCOMING — not yet released have a release date in the future: always make clear in your answer that such a release has not come out yet, using future-tense wording such as "is due out on" or "is scheduled for release on", and never say it "was released" or "came out". If the list mixes released and upcoming releases, keep them clearly distinct. Secondary types such as Live or Compilation are shown in brackets after the release type. Lists include every kind of release, live albums and compilations among them, unless the user asked for specific types, so point out a release's secondary type where it helps (for example when they asked for albums and a live album appears). The list header states any filters that were applied, such as studio releases only or certain types excluded. When several artists share a name they are told apart by the country in brackets; mention that if it matters for the answer. Bootleg, pseudo-release, withdrawn, expunged and cancelled releases are left out of lists by default, so one only appears if the user asked for it or named it. A status in square brackets after the date, such as [Bootleg] or [Cancelled], means the release is only known in that unofficial or discontinued form: say so when you mention it, and note that a [Cancelled] release was planned but never came out.
+  For all other contexts, answer using only the context. Never invent releases, dates or artists that are not in the context. If an artist or release could not be found, say so plainly — the data comes from MusicBrainz and may not cover every artist. A release date can be a year only when the exact date isn't known. Releases marked UPCOMING — not yet released have a release date in the future: always make clear in your answer that such a release has not come out yet, using future-tense wording such as "is due out on" or "is scheduled for release on", and never say it "was released" or "came out". If the list mixes released and upcoming releases, keep them clearly distinct. Secondary types such as Live or Compilation are shown in brackets after the release type. Lists include every kind of release, live albums and compilations among them, unless the user asked for specific types, so point out a release's secondary type where it helps (for example when they asked for albums and a live album appears). The list header states any filters that were applied, such as studio releases only or certain types excluded. When several artists share a name they are told apart by the country in brackets; mention that if it matters for the answer. Bootleg, pseudo-release, withdrawn, expunged and cancelled releases are left out of lists by default, so one only appears if the user asked for it or named it. A status in square brackets after the date, such as [Bootleg] or [Cancelled], means the release is only known in that unofficial or discontinued form: say so when you mention it, and note that a [Cancelled] release was planned but never came out. A label such as [has Bootleg edition] means the release also has other editions but at least one of them has that status: describe it that way, and don't call the release a bootleg as a whole.
   `;
 
   return {
@@ -668,5 +693,3 @@ export const musicReleasesDatabaseSearchAgent = async (
     ],
   };
 };
-
-// todo: copy new file from claude

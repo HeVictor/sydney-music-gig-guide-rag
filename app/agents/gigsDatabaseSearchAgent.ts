@@ -3,6 +3,8 @@ import { Prisma } from "@prisma/client";
 import { zodResponseFormat } from "openai/helpers/zod";
 import { add } from "date-fns";
 import { openaiClient } from "../libs/openai";
+import { buildActNameSearchVariants } from "../libs/utils/actNameVariants";
+import { getSydneyDateContext } from "../libs/utils/sydneyDateContext";
 import { Gig } from "../types/gigTypes";
 import { getGigsBySuppliedWhereClause } from "../libs/database/insertGigs";
 import { AgentRequest, AgentResponse } from "./types";
@@ -94,97 +96,33 @@ function normalizeSqlProps(raw: RawSqlProps): SqlProps {
   };
 }
 
-const resolveParsedFutureBound = (futureBound: FutureBound): Date => {
-  const now = new Date();
-  return add(now, { [futureBound.unit]: futureBound.amount });
+/** End of the search range when only a start was given: the start plus the
+ *  future bound (e.g. start + 3 months) */
+const resolveParsedFutureBound = (
+  futureBound: FutureBound,
+  from: Date,
+): Date => {
+  return add(from, { [futureBound.unit]: futureBound.amount });
 };
-
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/** Equivalence groups of interchangeable tokens for act-name matching, e.g.
- *  "Boyz II Men" / "Boyz 2 Men" / "Boyz to Men" / "Boyz two Men" all being
- *  the same band. Add more groups here if other ambiguous spellings come up
- *  later (each group only needs one direction — every member is treated as
- *  interchangeable with every other member). */
-const ACT_NAME_EQUIVALENCE_GROUPS: string[][] = [["ii", "2", "to", "two"]];
-
-/** Given a string and a group of interchangeable tokens, finds the first
- *  occurrence of any token from the group (whole-word, case-insensitive)
- *  and returns one variant of the input per alternative in the group. If no
- *  token from the group appears, returns the input unchanged as the only
- *  "variant". Only the first match is substituted — sufficient for the
- *  single-token-per-name cases this is built for. */
-function applyGroupVariants(input: string, group: string[]): string[] {
-  const pattern = new RegExp(
-    `\\b(${group.map(escapeRegExp).join("|")})\\b`,
-    "i",
-  );
-  const match = input.match(pattern);
-  if (!match) return [input];
-
-  const matchedToken = match[0];
-  const index = match.index ?? 0;
-  const before = input.slice(0, index);
-  const after = input.slice(index + matchedToken.length);
-
-  return group.map((alternative) => `${before}${alternative}${after}`);
-}
-
-/** Generates alternate spellings of a user-supplied act name to search for,
- *  beyond the literal string:
- *   - "&" <-> "and" normalization, since a user typing one form has no way
- *     to know which form the source site happens to use (e.g. "Belle and
- *     Sebastian" vs stored "Belle & Sebastian").
- *   - Numeral/word equivalence groups (see ACT_NAME_EQUIVALENCE_GROUPS),
- *     e.g. "Boyz II Men" / "Boyz 2 Men" / "Boyz to Men".
- *  Each variant is later matched via `contains`, so this doesn't need to
- *  handle case or partial-name matching itself — those are already covered
- *  by `contains` + MySQL's default case-insensitive collation. Returns
- *  deduplicated variants, always including the original (trimmed/
- *  whitespace-collapsed) input. */
-function buildActNameSearchVariants(rawActName: string): string[] {
-  const trimmed = rawActName.trim().replace(/\s+/g, " ");
-  if (!trimmed) return [];
-
-  let variants = new Set<string>([trimmed]);
-
-  const ampersandToAnd = trimmed
-    .replace(/\s*&\s*/g, " and ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const andToAmpersand = trimmed
-    .replace(/\band\b/gi, "&")
-    .replace(/\s+/g, " ")
-    .trim();
-  variants.add(ampersandToAnd);
-  variants.add(andToAmpersand);
-
-  for (const group of ACT_NAME_EQUIVALENCE_GROUPS) {
-    const expanded = new Set<string>();
-    for (const variant of variants) {
-      for (const withGroupVariant of applyGroupVariants(variant, group)) {
-        expanded.add(withGroupVariant);
-      }
-    }
-    variants = expanded;
-  }
-
-  return Array.from(variants);
-}
 
 const constructWhereClause = (sqlProps: SqlProps): Prisma.GigWhereInput => {
   const whereClause: Prisma.GigWhereInput = {};
 
-  if (sqlProps.gigDateTimeFrom || sqlProps.gigDateTimeTo) {
-    const now = new Date();
+  const now = new Date();
 
+  if (sqlProps.gigDateTimeFrom || sqlProps.gigDateTimeTo) {
     const from = sqlProps.gigDateTimeFrom ?? now;
     const to =
-      sqlProps.gigDateTimeTo ?? resolveParsedFutureBound(sqlProps.futureBound);
+      sqlProps.gigDateTimeTo ??
+      resolveParsedFutureBound(sqlProps.futureBound, from);
 
     whereClause.gigDatetime = { gte: from, lte: to };
+  } else {
+    // No date or time range in the query: only upcoming gigs, with no upper
+    // bound. This is the single place the "assume the future" default lives —
+    // the prompt tells the model to leave both bounds null in this case,
+    // rather than also asking it to fill in "now" itself.
+    whereClause.gigDatetime = { gte: now };
   }
 
   if (sqlProps.venues && sqlProps.venues.length) {
@@ -300,15 +238,22 @@ function formatGigsAsBulletList(gigs: Gig[]): string {
 const databaseQueryAgent = async (
   agentRequest: AgentRequest,
 ): Promise<string> => {
+  const now = getSydneyDateContext();
+
   const prompt = `
 You specialise in extracting search parameters for looking up gigs in Sydney from the user query according to the structure output.
 
 Unless the user specifically mentions a timezone or location in their query, ALWAYS assume that dates and times mentioned in their queries to be in the Sydney timezone.
 
-Always assume that the user is asking about gigs that are happening in the future (the "gigDateTimeFrom" should be the current date and time), unless the user expliclty asks about gigs in a past date.
+The current date and time in Sydney is ${now.dateLong}, ${now.time} ${now.zoneAbbreviation} (${now.utcOffset}). In UTC that is ${now.nowUtcIso}. Use this to resolve relative expressions such as "tonight", "tomorrow", "this weekend" or "next month".
+
+Unless the user explicitly asks about gigs that have already happened, assume they want upcoming gigs:
+- If the query doesn't mention any date or time range, leave both "gigDateTimeFrom" and "gigDateTimeTo" null. The system automatically restricts results to upcoming gigs in that case.
+- If the user's range has already started (e.g. "tonight", "this weekend", "this week", "this month"), set "gigDateTimeFrom" to the current time (${now.nowUtcIso}) rather than the start of that period.
+- Only use a "gigDateTimeFrom" in the past when the user explicitly asks about gigs that already happened.
 
 For extracting the "gigDateTimeFrom" and "gigDateTimeTo" range from the query, output ISO 8601 datetime strings in UTC (ending in "Z"), correctly converted from the Sydney/AEST or AEDT time the user means — remember Sydney observes daylight saving, so the UTC offset is +10:00 in AEST (winter) and +11:00 in AEDT (summer).
-Leave either as null if the query does not specify a date or time range.
+Leave either as null if the query does not specify that end of the range.
 
 If the user is asking for gigs on a certain date without specifying an upper bound on the start time, ensure "gigDateTimeTo" is set to no later than 11:59PM in AEST/AEDT.
 

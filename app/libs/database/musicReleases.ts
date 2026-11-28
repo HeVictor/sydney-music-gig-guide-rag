@@ -16,6 +16,7 @@ export type ArtistSummary = Prisma.MusicArtistGetPayload<{
 const releaseInclude = {
   artist: { select: artistSummarySelect },
   secondaryTypes: { select: { type: true } },
+  statuses: { select: { status: true } },
 } satisfies Prisma.MusicReleaseInclude;
 
 export type MusicReleaseWithArtist = Prisma.MusicReleaseGetPayload<{
