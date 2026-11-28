@@ -1,14 +1,14 @@
-// todo: convert registry.ts from mini-rag to use an agent executing function that works with this repo setup
-
-import { databaseSearchAgent } from "./databaseSearchAgent";
+import { gigsDatabaseSearchAgent } from "./gigsDatabaseSearchAgent";
 import { generalArtistInfoRagAgent } from "./generalArtistInfoRagAgent";
 import { AgentType, AgentRequest, AgentResponse } from "./types";
 import { unknownAgent } from "./unknownAgent";
+import { musicReleasesDatabaseSearchAgent } from "./musicReleasesDatabaseSearchAgent";
 
 type AgentExecutor = (request: AgentRequest) => Promise<AgentResponse>;
 
 export const agentRegistry: Record<AgentType, AgentExecutor> = {
-  databaseSearch: databaseSearchAgent,
+  gigsDatabaseSearch: gigsDatabaseSearchAgent,
+  musicReleasesDatabaseSearch: musicReleasesDatabaseSearchAgent,
   generalArtistInfoRag: generalArtistInfoRagAgent,
   unknown: unknownAgent,
 };

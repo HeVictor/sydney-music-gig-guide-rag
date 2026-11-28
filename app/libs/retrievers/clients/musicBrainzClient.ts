@@ -96,7 +96,70 @@ export interface MusicBrainzReleaseGroup {
   id: string; // MBID
   title: string;
   primaryType: string | null;
+  /** MusicBrainz secondary types, e.g. ["Live"] or ["Compilation"]. Empty for a plain studio release. */
+  secondaryTypes: string[];
+  /** Distinct statuses of this release group's releases (editions): "Official",
+   *  "Promotion", "Bootleg", "Pseudo-Release", "Withdrawn", "Expunged",
+   *  "Cancelled", or "Unspecified" for a release with no status set. Status
+   *  belongs to individual releases, not release groups, so a group can have
+   *  several. Empty if no releases were found for it. */
+  releaseStatuses: string[];
   firstReleaseDate: string | null;
+}
+
+/** Status recorded for a release that has none set in MusicBrainz. */
+export const UNSPECIFIED_RELEASE_STATUS = "Unspecified";
+
+/** Collects the distinct release statuses for each of an artist's release
+ *  groups, keyed by release-group MBID.
+ *
+ *  Status lives on releases (editions), and the release-group browse can't
+ *  include releases, so this browses the artist's releases instead (with
+ *  inc=release-groups to learn which group each belongs to). It reads each
+ *  release's own status rather than using the API's status= filter, because
+ *  that filter doesn't accept "expunged". Per MusicBrainz's paging notes, a
+ *  releases page can hold fewer than `limit` entries, so the offset advances
+ *  by the number actually returned. */
+async function getReleaseStatusesByReleaseGroup(
+  artistMbid: string,
+): Promise<Map<string, Set<string>>> {
+  const statusesByReleaseGroup = new Map<string, Set<string>>();
+  let offset = 0;
+
+  while (true) {
+    const url = `${API_ROOT}/release?artist=${artistMbid}&inc=release-groups&fmt=json&limit=100&offset=${offset}`;
+    const response = await rateLimitedFetch(url);
+    if (!response.ok) {
+      throw new Error(
+        `MusicBrainz release status lookup failed (${response.status}): ${artistMbid}`,
+      );
+    }
+
+    const data = (await response.json()) as {
+      "release-count": number;
+      releases: Array<{
+        status?: string | null;
+        "release-group"?: { id: string };
+      }>;
+    };
+
+    for (const release of data.releases) {
+      const releaseGroupId = release["release-group"]?.id;
+      if (!releaseGroupId) continue;
+
+      const statuses =
+        statusesByReleaseGroup.get(releaseGroupId) ?? new Set<string>();
+      statuses.add(release.status || UNSPECIFIED_RELEASE_STATUS);
+      statusesByReleaseGroup.set(releaseGroupId, statuses);
+    }
+
+    // An empty page would never advance the offset, so stop rather than loop forever.
+    if (data.releases.length === 0) break;
+    offset += data.releases.length;
+    if (offset >= data["release-count"]) break;
+  }
+
+  return statusesByReleaseGroup;
 }
 
 /** Fetches every release-group (album/EP/single/etc.) for a given artist
@@ -123,6 +186,7 @@ export async function getReleaseGroupsForArtist(
         id: string;
         title: string;
         "primary-type"?: string;
+        "secondary-types"?: string[];
         "first-release-date"?: string;
       }>;
     };
@@ -132,12 +196,23 @@ export async function getReleaseGroupsForArtist(
         id: rg.id,
         title: rg.title,
         primaryType: rg["primary-type"] ?? null,
+        secondaryTypes: rg["secondary-types"] ?? [],
+        releaseStatuses: [],
         firstReleaseDate: rg["first-release-date"] || null,
       });
     }
 
     offset += pageSize;
     if (offset >= data["release-group-count"]) break;
+  }
+
+  // A second set of requests (the artist's releases) supplies each group's statuses.
+  const statusesByReleaseGroup =
+    await getReleaseStatusesByReleaseGroup(artistMbid);
+  for (const releaseGroup of releaseGroups) {
+    releaseGroup.releaseStatuses = Array.from(
+      statusesByReleaseGroup.get(releaseGroup.id) ?? [],
+    );
   }
 
   return releaseGroups;
@@ -198,3 +273,5 @@ export async function getArtistExternalLinks(
 
   return { wikidataId, wikipediaTitle, officialWebsite };
 }
+
+// Read and copy SCHEMA onwards from Claude

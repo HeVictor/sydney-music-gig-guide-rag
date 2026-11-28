@@ -41,5 +41,3 @@ export async function POST(req: Request) {
     return new Response("Internal server error", { status: 500 });
   }
 }
-
-// todo: test this endpoint out and fix whatever needs to be fixed from the result

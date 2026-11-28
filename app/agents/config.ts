@@ -1,10 +1,15 @@
 import { AgentType, AgentConfig } from "./types";
 
 export const agentConfigs: Record<AgentType, AgentConfig> = {
-  databaseSearch: {
-    name: "Database Search Agent",
+  gigsDatabaseSearch: {
+    name: "Gigs Database Search Agent",
     description:
       "For extracting search parameters from user queries to look up data for gigs in Sydney, and returning the results",
+  },
+  musicReleasesDatabaseSearch: {
+    name: "Music Releases Database Search Agent",
+    description:
+      "For extracting search parameters from user queries to look up music releases (albums, EPs and singles) by artists",
   },
   generalArtistInfoRag: {
     name: "General Artist Info Agent",

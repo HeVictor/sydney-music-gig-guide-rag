@@ -7,7 +7,7 @@
 The app is currently centered around scraping `sydneymusic.net` for gigs happening in Sydney and the artists playing them, and then based on the artists that
 were scraped we attempt to fetch music release and general information from MusicBrainz, and then extend it to fetching data from last.fm based on the ID returned from MusicBrainz. The issue is we are doing a match with artists based mostly on name alone (and country when it is provided), thus if there are more than one artist that has the same name there is the possibility that we are getting the wrong artist from MusicBrainz (and subsequently other sources) compared to the one that is actually playing a gig in Sydney.
 
-### Database search agent only returns raw SQL database results
+### Gigs Database search agent only returns raw SQL database results - Completed ✅
 
 At the moment, the database search agent only returns the raw Gigs objects from the SQL query that matches the user query. We should aim to provide the SQL output as context for an LLM to form another RAG agent so the user can get a nicely formatted, natural language response to their queries.
 

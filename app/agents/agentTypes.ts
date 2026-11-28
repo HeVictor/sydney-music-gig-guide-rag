@@ -1,5 +1,9 @@
 export type AgentAction = {
-  action: "generalArtistInfoQuery" | "databaseSearch" | "none";
+  action:
+    | "generalArtistInfoQuery"
+    | "gigsDatabaseSearch"
+    | "musicReleasesDatabaseSearch"
+    | "none";
   originalQuery: string;
   agentQuery: string;
 };

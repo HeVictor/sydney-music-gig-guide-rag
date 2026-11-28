@@ -2,6 +2,7 @@ import { PrismaClient, ArtistMatchStatus } from "@prisma/client";
 import {
   searchArtistByNameAndCountry,
   getReleaseGroupsForArtist,
+  type MusicBrainzReleaseGroup,
 } from "./libs/retrievers/clients/musicBrainzClient";
 
 const prisma = new PrismaClient();
@@ -93,6 +94,69 @@ function extractCountryHint(
   const raw = match[1].trim();
   const isoCode = COUNTRY_HINT_TO_ISO[raw.toLowerCase()];
   return isoCode ? { raw, isoCode } : null;
+}
+
+/** Upserts an artist's release-groups, then replaces the stored secondary
+ *  types (Live, Compilation, etc.) and release statuses (Official, Bootleg,
+ *  etc.) for those releases so they always mirror what MusicBrainz currently
+ *  says. Used by both the initial resolution and
+ *  the periodic refresh, so re-running either backfills secondary types on
+ *  releases stored before they were tracked. */
+async function storeReleaseGroups(
+  artistId: string,
+  releaseGroups: MusicBrainzReleaseGroup[],
+): Promise<void> {
+  for (const rg of releaseGroups) {
+    await prisma.musicRelease.upsert({
+      where: { id: rg.id },
+      create: {
+        id: rg.id,
+        artistId,
+        title: rg.title,
+        primaryType: rg.primaryType,
+        firstReleaseDate: rg.firstReleaseDate,
+      },
+      update: {
+        title: rg.title,
+        primaryType: rg.primaryType,
+        firstReleaseDate: rg.firstReleaseDate,
+      },
+    });
+  }
+
+  if (releaseGroups.length === 0) return;
+
+  const releaseIds = releaseGroups.map((rg) => rg.id);
+
+  const secondaryTypeRows = releaseGroups.flatMap((rg) =>
+    Array.from(new Set(rg.secondaryTypes)).map((type) => ({
+      releaseId: rg.id,
+      type,
+    })),
+  );
+  const statusRows = releaseGroups.flatMap((rg) =>
+    Array.from(new Set(rg.releaseStatuses)).map((status) => ({
+      releaseId: rg.id,
+      status,
+    })),
+  );
+
+  await prisma.$transaction([
+    prisma.musicReleaseSecondaryType.deleteMany({
+      where: { releaseId: { in: releaseIds } },
+    }),
+    prisma.musicReleaseSecondaryType.createMany({
+      data: secondaryTypeRows,
+      skipDuplicates: true,
+    }),
+    prisma.musicReleaseStatus.deleteMany({
+      where: { releaseId: { in: releaseIds } },
+    }),
+    prisma.musicReleaseStatus.createMany({
+      data: statusRows,
+      skipDuplicates: true,
+    }),
+  ]);
 }
 
 /** Resolves one cleaned act name against MusicBrainz, storing the result
@@ -188,23 +252,7 @@ async function resolveOneActName(
   });
 
   const releaseGroups = await getReleaseGroupsForArtist(best.id);
-  for (const rg of releaseGroups) {
-    await prisma.musicRelease.upsert({
-      where: { id: rg.id },
-      create: {
-        id: rg.id,
-        artistId: best.id,
-        title: rg.title,
-        primaryType: rg.primaryType,
-        firstReleaseDate: rg.firstReleaseDate,
-      },
-      update: {
-        title: rg.title,
-        primaryType: rg.primaryType,
-        firstReleaseDate: rg.firstReleaseDate,
-      },
-    });
-  }
+  await storeReleaseGroups(best.id, releaseGroups);
 
   console.log(
     `Matched "${cleanedActName}" -> ${best.name} (${best.id}), ${releaseGroups.length} release(s)`,
@@ -225,23 +273,7 @@ export async function refreshReleasesForMatchedArtists(): Promise<void> {
   for (const artist of artists) {
     try {
       const releaseGroups = await getReleaseGroupsForArtist(artist.id);
-      for (const rg of releaseGroups) {
-        await prisma.musicRelease.upsert({
-          where: { id: rg.id },
-          create: {
-            id: rg.id,
-            artistId: artist.id,
-            title: rg.title,
-            primaryType: rg.primaryType,
-            firstReleaseDate: rg.firstReleaseDate,
-          },
-          update: {
-            title: rg.title,
-            primaryType: rg.primaryType,
-            firstReleaseDate: rg.firstReleaseDate,
-          },
-        });
-      }
+      await storeReleaseGroups(artist.id, releaseGroups);
       console.log(
         `Refreshed ${artist.name}: ${releaseGroups.length} release(s)`,
       );
